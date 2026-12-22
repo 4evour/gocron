@@ -1012,7 +1012,8 @@ func WithTags(tags ...string) JobOption {
 
 // WithIdentifier sets the identifier for the job. The identifier
 // is used to uniquely identify the job and is used for logging
-// and metrics.
+// and metrics. NewJob returns ErrJobIdentifierExists if another job
+// in the scheduler already uses the same identifier.
 func WithIdentifier(id uuid.UUID) JobOption {
 	return func(j *internalJob, _ time.Time) error {
 		if id == uuid.Nil {

@@ -68,6 +68,8 @@ type Scheduler interface {
 	// NewJob creates a new job in the Scheduler. The job is scheduled per the provided
 	// definition when the Scheduler is started. If the Scheduler is already running
 	// the job will be scheduled when the Scheduler is started.
+	// If the job identifier supplied through WithIdentifier is already in use,
+	// NewJob returns ErrJobIdentifierExists and leaves the existing job unchanged.
 	// If you set the first argument of your Task func to be a context.Context,
 	// gocron will pass in a context (either the default Job context, or one
 	// provided via WithContext) to the job and will cancel the context on shutdown.
@@ -145,7 +147,7 @@ type scheduler struct {
 	// used to run a job on-demand when requested by the client
 	runJobRequestCh chan runJobRequest
 	// new jobs are received here
-	newJobCh chan newJobIn
+	newJobCh chan *newJobIn
 	// requests from the client to remove jobs by ID are received here
 	removeJobCh chan uuid.UUID
 	// requests from the client to remove jobs by tags are received here
@@ -159,6 +161,13 @@ type newJobIn struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 	job    internalJob
+	// create reports whether this request comes from NewJob (true) or
+	// Update (false). NewJob must not replace a job that already uses
+	// the requested identifier; Update keeps its replacement semantics.
+	create bool
+	// err is set by selectNewJob before cancel is called, and read by
+	// addOrUpdateJob after the request's context is done.
+	err error
 }
 
 type jobOutRequest struct {
@@ -206,7 +215,7 @@ func NewScheduler(options ...SchedulerOption) (Scheduler, error) {
 		location:       time.Local,
 		logger:         &noOpLogger{},
 
-		newJobCh:           make(chan newJobIn),
+		newJobCh:           make(chan *newJobIn),
 		removeJobCh:        make(chan uuid.UUID),
 		removeJobsByTagsCh: make(chan []string),
 		startCh:            make(chan struct{}),
@@ -808,11 +817,22 @@ func (s *scheduler) prepareFirstRun(j internalJob) (internalJob, bool) {
 }
 
 // selectNewJob installs a job produced by addOrUpdateJob into s.jobs.
+// A NewJob request whose identifier is already registered is rejected
+// with ErrJobIdentifierExists, leaving the existing job and its timer
+// untouched. The error is reported to the caller through in.err.
 // Runs the job's initial nextRun computation and, if the scheduler is
 // already started, wires it into the executor immediately. Signals
 // completion via in.cancel() so NewJob can return.
-func (s *scheduler) selectNewJob(in newJobIn) {
+func (s *scheduler) selectNewJob(in *newJobIn) {
 	j := in.job
+	if in.create {
+		if _, exists := s.jobs[j.id]; exists {
+			j.cancel()
+			in.err = ErrJobIdentifierExists
+			in.cancel()
+			return
+		}
+	}
 	if s.started.Load() {
 		updated, drop := s.prepareFirstRun(j)
 		j = updated
@@ -1091,18 +1111,23 @@ func (s *scheduler) addOrUpdateJob(id uuid.UUID, definition JobDefinition, taskW
 	}
 
 	newJobCtx, newJobCancel := context.WithCancel(context.Background())
-	select {
-	case <-s.shutdownCtx.Done():
-		newJobCancel()
-	case s.newJobCh <- newJobIn{
+	in := &newJobIn{
 		ctx:    newJobCtx,
 		cancel: newJobCancel,
 		job:    j,
-	}:
+		create: id == uuid.Nil,
+	}
+	select {
+	case <-s.shutdownCtx.Done():
+		newJobCancel()
+	case s.newJobCh <- in:
 	}
 
 	select {
 	case <-newJobCtx.Done():
+		if in.err != nil {
+			return nil, in.err
+		}
 	case <-s.shutdownCtx.Done():
 		newJobCancel()
 	}

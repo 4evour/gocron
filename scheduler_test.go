@@ -945,6 +945,315 @@ func TestScheduler_NewJob(t *testing.T) {
 	}
 }
 
+func TestScheduler_NewJobDuplicateIdentifier(t *testing.T) {
+	defer verifyNoGoroutineLeaks(t)
+
+	start := time.Date(2026, time.December, 23, 9, 0, 0, 0, time.UTC)
+
+	t.Run("rejects a duplicate identifier and keeps the original job scheduled", func(t *testing.T) {
+		clock := clockwork.NewFakeClockAt(start)
+		s := newTestScheduler(t, WithClock(clock), WithLocation(time.UTC))
+		defer func() { require.NoError(t, s.Shutdown()) }()
+
+		id := uuid.New()
+		var runsA, runsB atomic.Int32
+		aRuns := make(chan struct{}, 4)
+		a, err := s.NewJob(
+			DurationJob(time.Hour),
+			NewTask(func() {
+				runsA.Add(1)
+				aRuns <- struct{}{}
+			}),
+			WithIdentifier(id),
+		)
+		require.NoError(t, err)
+
+		s.Start()
+		expectedNext := start.Add(time.Hour)
+		next, err := a.NextRun()
+		require.NoError(t, err)
+		require.Equal(t, expectedNext, next)
+
+		b, err := s.NewJob(
+			DurationJob(2*time.Hour),
+			NewTask(func() { runsB.Add(1) }),
+			WithIdentifier(id),
+		)
+		require.ErrorIs(t, err, ErrJobIdentifierExists)
+		require.Nil(t, b)
+
+		jobs := s.Jobs()
+		require.Len(t, jobs, 1)
+		require.Equal(t, id, jobs[0].ID())
+		next, err = a.NextRun()
+		require.NoError(t, err)
+		require.Equal(t, expectedNext, next, "the rejected job changed the original schedule")
+
+		clock.Advance(time.Hour)
+		select {
+		case <-aRuns:
+		case <-time.After(time.Second):
+			t.Fatal("original job did not run at its scheduled time")
+		}
+		require.Equal(t, int32(1), runsA.Load())
+		require.Zero(t, runsB.Load(), "the rejected job ran on the original job's timer")
+
+		require.Eventually(t, func() bool {
+			n, err := a.NextRun()
+			return err == nil && n.Equal(start.Add(2*time.Hour))
+		}, time.Second, time.Millisecond, "original job was not rescheduled")
+
+		clock.Advance(time.Hour)
+		select {
+		case <-aRuns:
+		case <-time.After(time.Second):
+			t.Fatal("original job did not run at its next scheduled time")
+		}
+		time.Sleep(50 * time.Millisecond)
+		require.Equal(t, int32(2), runsA.Load())
+		require.Zero(t, runsB.Load(), "the rejected job ran at the time its own schedule would have started")
+	})
+
+	t.Run("rejects a duplicate identifier before the scheduler starts", func(t *testing.T) {
+		clock := clockwork.NewFakeClockAt(start)
+		s := newTestScheduler(t, WithClock(clock), WithLocation(time.UTC))
+		defer func() { require.NoError(t, s.Shutdown()) }()
+
+		id := uuid.New()
+		var runsA, runsB atomic.Int32
+		aRuns := make(chan struct{}, 1)
+		a, err := s.NewJob(
+			DurationJob(time.Hour),
+			NewTask(func() {
+				runsA.Add(1)
+				aRuns <- struct{}{}
+			}),
+			WithIdentifier(id),
+		)
+		require.NoError(t, err)
+
+		b, err := s.NewJob(
+			DurationJob(2*time.Hour),
+			NewTask(func() { runsB.Add(1) }),
+			WithIdentifier(id),
+		)
+		require.ErrorIs(t, err, ErrJobIdentifierExists)
+		require.Nil(t, b)
+
+		jobs := s.Jobs()
+		require.Len(t, jobs, 1)
+		require.Equal(t, id, jobs[0].ID())
+
+		s.Start()
+		next, err := a.NextRun()
+		require.NoError(t, err)
+		require.Equal(t, start.Add(time.Hour), next)
+
+		clock.Advance(time.Hour)
+		select {
+		case <-aRuns:
+		case <-time.After(time.Second):
+			t.Fatal("original job did not run at its scheduled time")
+		}
+		time.Sleep(50 * time.Millisecond)
+		require.Equal(t, int32(1), runsA.Load())
+		require.Zero(t, runsB.Load())
+	})
+
+	t.Run("jobs with distinct identifiers still run independently", func(t *testing.T) {
+		clock := clockwork.NewFakeClockAt(start)
+		s := newTestScheduler(t, WithClock(clock), WithLocation(time.UTC))
+		defer func() { require.NoError(t, s.Shutdown()) }()
+
+		var runsA, runsB atomic.Int32
+		aRuns := make(chan struct{}, 4)
+		bRuns := make(chan struct{}, 4)
+		_, err := s.NewJob(
+			DurationJob(time.Hour),
+			NewTask(func() {
+				runsA.Add(1)
+				aRuns <- struct{}{}
+			}),
+			WithIdentifier(uuid.New()),
+		)
+		require.NoError(t, err)
+		b, err := s.NewJob(
+			DurationJob(2*time.Hour),
+			NewTask(func() {
+				runsB.Add(1)
+				bRuns <- struct{}{}
+			}),
+			WithIdentifier(uuid.New()),
+		)
+		require.NoError(t, err)
+		require.Len(t, s.Jobs(), 2)
+
+		s.Start()
+		nextB, err := b.NextRun()
+		require.NoError(t, err)
+		require.Equal(t, start.Add(2*time.Hour), nextB)
+
+		clock.Advance(time.Hour)
+		select {
+		case <-aRuns:
+		case <-time.After(time.Second):
+			t.Fatal("one-hour job did not run")
+		}
+		assert.Equal(t, int32(1), runsA.Load())
+		assert.Zero(t, runsB.Load())
+
+		require.Eventually(t, func() bool {
+			n, err := b.NextRun()
+			return err == nil && n.Equal(start.Add(2*time.Hour))
+		}, time.Second, time.Millisecond)
+
+		clock.Advance(time.Hour)
+		select {
+		case <-aRuns:
+		case <-time.After(time.Second):
+			t.Fatal("one-hour job did not run a second time")
+		}
+		select {
+		case <-bRuns:
+		case <-time.After(time.Second):
+			t.Fatal("two-hour job did not run at its scheduled time")
+		}
+		assert.Equal(t, int32(2), runsA.Load())
+		assert.Equal(t, int32(1), runsB.Load())
+	})
+
+	t.Run("identifier can be reused after the original job is removed", func(t *testing.T) {
+		clock := clockwork.NewFakeClockAt(start)
+		s := newTestScheduler(t, WithClock(clock), WithLocation(time.UTC))
+		defer func() { require.NoError(t, s.Shutdown()) }()
+
+		id := uuid.New()
+		var runsA, runsB atomic.Int32
+		aRuns := make(chan struct{}, 1)
+		bRuns := make(chan struct{}, 1)
+		a, err := s.NewJob(
+			DurationJob(time.Hour),
+			NewTask(func() {
+				runsA.Add(1)
+				aRuns <- struct{}{}
+			}),
+			WithIdentifier(id),
+		)
+		require.NoError(t, err)
+
+		s.Start()
+		clock.Advance(time.Hour)
+		select {
+		case <-aRuns:
+		case <-time.After(time.Second):
+			t.Fatal("original job did not run")
+		}
+		require.NoError(t, s.RemoveJob(a.ID()))
+		require.Empty(t, s.Jobs())
+
+		b, err := s.NewJob(
+			DurationJob(2*time.Hour),
+			NewTask(func() {
+				runsB.Add(1)
+				bRuns <- struct{}{}
+			}),
+			WithIdentifier(id),
+		)
+		require.NoError(t, err)
+		require.Len(t, s.Jobs(), 1)
+		expectedNext := start.Add(3 * time.Hour)
+		next, err := b.NextRun()
+		require.NoError(t, err)
+		require.Equal(t, expectedNext, next)
+
+		clock.Advance(2 * time.Hour)
+		select {
+		case <-bRuns:
+		case <-time.After(time.Second):
+			t.Fatal("replacement job did not run")
+		}
+		time.Sleep(50 * time.Millisecond)
+		require.Equal(t, int32(1), runsA.Load(), "the removed job ran again")
+		require.Equal(t, int32(1), runsB.Load())
+	})
+
+	t.Run("Update still replaces a job with the same identifier", func(t *testing.T) {
+		clock := clockwork.NewFakeClockAt(start)
+		s := newTestScheduler(t, WithClock(clock), WithLocation(time.UTC))
+		defer func() { require.NoError(t, s.Shutdown()) }()
+
+		id := uuid.New()
+		var runsA, runsUpdated atomic.Int32
+		a, err := s.NewJob(
+			DurationJob(time.Hour),
+			NewTask(func() { runsA.Add(1) }),
+			WithIdentifier(id),
+		)
+		require.NoError(t, err)
+
+		s.Start()
+		updated, err := s.Update(
+			a.ID(),
+			DurationJob(2*time.Hour),
+			NewTask(func() { runsUpdated.Add(1) }),
+		)
+		require.NoError(t, err)
+		require.NotNil(t, updated)
+		require.Equal(t, id, updated.ID())
+		require.Len(t, s.Jobs(), 1)
+		next, err := updated.NextRun()
+		require.NoError(t, err)
+		require.Equal(t, start.Add(2*time.Hour), next)
+
+		clock.Advance(time.Hour)
+		time.Sleep(50 * time.Millisecond)
+		require.Zero(t, runsA.Load(), "the replaced job's timer fired")
+		require.Zero(t, runsUpdated.Load(), "the replacement job ran before its new schedule")
+
+		clock.Advance(time.Hour)
+		require.Eventually(t, func() bool {
+			return runsUpdated.Load() == 1
+		}, time.Second, time.Millisecond, "the replacement job did not run at its new schedule")
+		require.Zero(t, runsA.Load())
+	})
+
+	t.Run("only one concurrent NewJob with the same identifier succeeds", func(t *testing.T) {
+		s := newTestScheduler(t, WithClock(clockwork.NewFakeClockAt(start)))
+		defer func() { require.NoError(t, s.Shutdown()) }()
+
+		id := uuid.New()
+		const attempts = 8
+		var wg sync.WaitGroup
+		errs := make([]error, attempts)
+		jobs := make([]Job, attempts)
+		for i := range attempts {
+			wg.Add(1)
+			go func(i int) {
+				defer wg.Done()
+				jobs[i], errs[i] = s.NewJob(
+					DurationJob(time.Hour),
+					NewTask(func() {}),
+					WithIdentifier(id),
+				)
+			}(i)
+		}
+		wg.Wait()
+
+		succeeded := 0
+		for i, err := range errs {
+			if err == nil {
+				succeeded++
+				require.NotNil(t, jobs[i])
+				continue
+			}
+			require.ErrorIs(t, err, ErrJobIdentifierExists)
+			require.Nil(t, jobs[i])
+		}
+		require.Equal(t, 1, succeeded)
+		require.Len(t, s.Jobs(), 1)
+	})
+}
+
 func TestScheduler_NewJobErrors(t *testing.T) {
 	defer verifyNoGoroutineLeaks(t)
 	tests := []struct {
